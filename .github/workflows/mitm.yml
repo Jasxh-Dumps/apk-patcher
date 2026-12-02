@@ -1,0 +1,144 @@
+name: APK MITM Prep (No Frida)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Direct APK download URL (leave empty to use original.apk from repo)'
+        required: false
+        default: ''
+  push:
+    branches: [ main ]
+    paths:
+      - 'original.apk'
+
+jobs:
+  patch-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Java ──────────────────────────────────────────────────────────────────
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      # ── Node.js (required by apk-mitm) ────────────────────────────────────────
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── apktool 3.0.1 ─────────────────────────────────────────────────────────
+      - name: Install apktool 3.0.1
+        run: |
+          wget -q https://github.com/iBotPeaches/Apktool/releases/download/v3.0.1/apktool_3.0.1.jar \
+               -O apktool.jar
+          sudo mv apktool.jar /usr/local/bin/apktool.jar
+          printf '#!/bin/bash\nexec java -jar /usr/local/bin/apktool.jar "$@"\n' \
+               | sudo tee /usr/local/bin/apktool > /dev/null
+          sudo chmod +x /usr/local/bin/apktool
+          apktool --version
+
+      # ── Android build-tools (zipalign + apksigner) ────────────────────────────
+      - name: Install Android cmdline-tools & build-tools
+        run: |
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-14742923_latest.zip \
+               -O cmdline.zip
+          unzip -q cmdline.zip -d cmdline-tools
+          mkdir -p ~/android-sdk/cmdline-tools/latest
+          mv cmdline-tools/cmdline-tools/* ~/android-sdk/cmdline-tools/latest/
+          yes | ~/android-sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1
+          ~/android-sdk/cmdline-tools/latest/bin/sdkmanager "build-tools;35.0.0" "platform-tools"
+          echo "$HOME/android-sdk/build-tools/35.0.0" >> $GITHUB_PATH
+
+      # ── apk-mitm ──────────────────────────────────────────────────────────────
+      - name: Install apk-mitm
+        run: npm install -g apk-mitm
+
+      # ── Resolve APK source: URL input OR repo file ────────────────────────────
+      - name: Prepare input APK
+        run: |
+          APK_URL="${{ github.event.inputs.apk_url }}"
+          if [ -n "$APK_URL" ]; then
+            echo "Downloading APK from URL: $APK_URL"
+            curl -L "$APK_URL" -o original.apk
+            echo "Downloaded: $(ls -lh original.apk)"
+          else
+            echo "No URL provided — using original.apk from repo"
+            if [ ! -f original.apk ]; then
+              echo "ERROR: original.apk not found in repo and no URL supplied"
+              exit 1
+            fi
+            echo "Using repo file: $(ls -lh original.apk)"
+          fi
+
+      # ── STEP 1: apk-mitm → 去除证书固定，替换网络安全配置 ──────────────────────
+      - name: Run apk-mitm on original APK
+        run: |
+          apk-mitm original.apk --apktool /usr/local/bin/apktool.jar
+          MITM_OUT=$(find "$GITHUB_WORKSPACE" -maxdepth 2 -name "*patched*.apk" | head -1)
+          if [ -z "$MITM_OUT" ]; then
+            echo "ERROR: apk-mitm output not found"
+            exit 1
+          fi
+          echo "apk-mitm output: $MITM_OUT"
+          echo "MITM_OUT=$MITM_OUT" >> $GITHUB_ENV
+
+      # ── STEP 2: 反编译 apk-mitm 的产物，以便进行必要的 Manifest 调整 ──────────
+      - name: Decompile mitm-patched APK
+        run: |
+          apktool d "$MITM_OUT" -f -o decoded
+
+      # ── STEP 3: 确保 INTERNET 权限 (流量拦截的前提) ────────────────────────────
+      - name: Ensure INTERNET permission
+        run: |
+          MANIFEST="decoded/AndroidManifest.xml"
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i '/<\/manifest>/i \    <uses-permission android:name="android.permission.INTERNET" />' "$MANIFEST"
+            echo "Added INTERNET permission."
+          else
+            echo "INTERNET permission already present."
+          fi
+
+      # ── STEP 4: 重新打包 ──────────────────────────────────────────────────────
+      - name: Rebuild APK
+        run: apktool b decoded -o repackaged-unsigned.apk
+
+      # ── STEP 5: 对齐 (必须先于签名) ───────────────────────────────────────────
+      - name: Align APK
+        run: zipalign -v -f 4 repackaged-unsigned.apk aligned.apk
+
+      # ── STEP 6: 使用你的密钥签名 ──────────────────────────────────────────────
+      - name: Decode keystore
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > my.keystore
+
+      - name: Sign APK
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          apksigner sign \
+            --ks my.keystore \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass pass:"$KS_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            aligned.apk
+
+      # ── STEP 7: 验证签名 ──────────────────────────────────────────────────────
+      - name: Verify signed APK
+        run: apksigner verify -v aligned.apk
+
+      # ── 上传最终 APK ──────────────────────────────────────────────────────────
+      - name: Upload final patched APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mitm-ready-apk
+          path: aligned.apk
+          retention-days: 7
