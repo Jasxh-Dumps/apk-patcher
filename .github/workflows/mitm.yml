@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: 'Direct APK/APKS download URL (leave empty to use original.apk from repo)'
+        description: 'Direct APK/APKS download URL (leave empty to use original.apk / original.apks from repo)'
         required: false
         default: ''
   push:
@@ -61,25 +61,25 @@ jobs:
       - name: Install apk-mitm
         run: npm install -g apk-mitm
 
-      # ── 确保 zip/unzip 可用 (apk-mitm 处理 .apks 所需) ─────────────────────────
+      # ── zip/unzip (apk-mitm 处理 .apks 所需) ─────────────────────────────────
       - name: Ensure zip/unzip are installed
         run: sudo apt-get update && sudo apt-get install -y zip unzip
 
-      # ── Resolve APK source: URL input OR repo file ────────────────────────────
+      # ── Resolve input: URL 输入或仓库中的 original.apk / original.apks ────────
       - name: Prepare input file
         run: |
           APK_URL="${{ github.event.inputs.apk_url }}"
-          INPUT_FILE="original.apk" # 默认值，后续会被覆盖
+          INPUT_FILE="original.apk"   # 默认值
+
           if [ -n "$APK_URL" ]; then
             echo "Downloading from URL: $APK_URL"
-            # 根据 URL 后缀猜测文件名，否则使用默认名
             if [[ "$APK_URL" == *.apks ]]; then
               INPUT_FILE="original.apks"
             fi
             curl -L "$APK_URL" -o "$INPUT_FILE"
             echo "Downloaded: $(ls -lh "$INPUT_FILE")"
           else
-            echo "No URL provided — checking repo for original.apk or original.apks"
+            echo "No URL provided — checking repo for original.apk / original.apks"
             if [ -f "original.apks" ]; then
               INPUT_FILE="original.apks"
             elif [ -f "original.apk" ]; then
@@ -90,17 +90,51 @@ jobs:
             fi
             echo "Using repo file: $(ls -lh "$INPUT_FILE")"
           fi
+
           echo "INPUT_FILE=$INPUT_FILE" >> $GITHUB_ENV
+
+      # ── 如果输入是 .apks，用 bundletool 提取 base-master.apk ──────────────────
+      - name: Extract base APK if input is .apks
+        if: endsWith(env.INPUT_FILE, '.apks')
+        run: |
+          echo "Input is .apks → extracting base APK with bundletool..."
+          curl -L -o bundletool.jar \
+            https://github.com/google/bundletool/releases/latest/download/bundletool-all.jar
+
+          java -jar bundletool.jar extract-apks \
+            --apks="$INPUT_FILE" --output-dir=extracted
+
+          echo "Contents of extracted/:"
+          find extracted -maxdepth 2 -name '*.apk' -exec ls -lh {} \;
+
+          # 优先 base-master.apk，其次 base.apk、universal.apk
+          BASE_APK=$(find extracted -maxdepth 2 \
+            \( -name 'base-master.apk' -o -name 'base.apk' -o -name 'universal.apk' \) \
+            | head -1)
+
+          if [ -z "$BASE_APK" ]; then
+            echo "ERROR: Could not find base APK inside .apks file."
+            exit 1
+          fi
+
+          cp "$BASE_APK" original.apk
+          echo "Extracted base APK: $(ls -lh original.apk)"
+
+          # 覆盖 INPUT_FILE，让后续步骤使用提取出的单一 APK
+          echo "INPUT_FILE=original.apk" >> $GITHUB_ENV
 
       # ── STEP 1: apk-mitm → 去除证书固定，替换网络安全配置 ──────────────────────
       - name: Run apk-mitm
         run: |
           echo "Patching: $INPUT_FILE"
           apk-mitm "$INPUT_FILE" --apktool /usr/local/bin/apktool.jar
-          # 查找 apk-mitm 的输出产物
+
+          # 找出 apk-mitm 的输出产物
           MITM_OUT=$(find "$GITHUB_WORKSPACE" -maxdepth 2 -name "*patched*.apk" | head -1)
           if [ -z "$MITM_OUT" ]; then
             echo "ERROR: apk-mitm output not found"
+            echo "Workspace contents:"
+            ls -lh "$GITHUB_WORKSPACE"
             exit 1
           fi
           echo "apk-mitm output: $MITM_OUT"
